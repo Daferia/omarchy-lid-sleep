@@ -6,11 +6,17 @@
 #   still closed after the delay, on battery -> hibernate (uses ~0% battery)
 #   on AC power -> stays in light sleep
 #
-# Settings are systemd drop-in files, so they survive Omarchy updates:
-LOGIND_CONF=/etc/systemd/logind.conf.d/30-lid-sleep.conf
-SLEEP_CONF=/etc/systemd/sleep.conf.d/30-lid-sleep.conf
+# Settings are systemd drop-in files, so they survive Omarchy updates. The high
+# sort order beats Omarchy's own 10/20/30-lid-*.conf drop-ins, and a post-update
+# hook restores the user's choices if an update still replaces them.
+LOGIND_CONF=/etc/systemd/logind.conf.d/60-lid-sleep.conf
+SLEEP_CONF=/etc/systemd/sleep.conf.d/60-lid-sleep.conf
+# Installations from before 1.2.2 used 30-lid-sleep.conf; migrate/remove it.
+OLD_LOGIND_CONF=/etc/systemd/logind.conf.d/30-lid-sleep.conf
+OLD_SLEEP_CONF=/etc/systemd/sleep.conf.d/30-lid-sleep.conf
 HOOK=/usr/lib/systemd/system-sleep/lid-sleep-log
 STATE_DIR=/var/lib/lid-sleep
+SETTINGS_DIR=$STATE_DIR/settings
 KBD_HOOK=/usr/lib/systemd/system-sleep/lid-sleep-kbd-backlight
 KBD_UNIT=lid-sleep-kbd-backlight.service
 KBD_UNIT_FILE=/etc/systemd/system/$KBD_UNIT
@@ -29,6 +35,26 @@ set -euo pipefail
 
 # Under pkexec (the desktop widget) we are already root.
 SUDO=sudo; [[ $EUID -eq 0 ]] && SUDO=
+SELF=$(realpath "$0")
+
+# pkexec runs as root with a minimal environment, so resolve the user's home
+# from PKEXEC_UID / SUDO_UID when installing the user's post-update hook.
+user_home() {
+  local uid=${PKEXEC_UID:-${SUDO_UID:-}}
+  if [[ -n $uid ]]; then
+    getent passwd "$uid" | cut -d: -f6
+  else
+    echo "$HOME"
+  fi
+}
+
+user_config_home() {
+  echo "${XDG_CONFIG_HOME:-$(user_home)/.config}"
+}
+
+restore_hook_path() {
+  echo "$(user_config_home)/omarchy/hooks/post-update.d/lid-sleep-restore.hook"
+}
 
 usage() {
   cat <<USAGE
@@ -45,6 +71,7 @@ Usage: lid-sleep <command>
                          off while asleep or with the lid closed (e.g. 50)
   backlight manual       Stop managing the keyboard backlight
   history                Battery used during each recent sleep
+  restore                Re-apply saved settings if an Omarchy update overrode them
   updates on|off         Check GitHub once a day for a newer version (default on)
   latest                 Print the newer version number, if there is one
   json                   Status as JSON (used by the desktop widget)
@@ -278,6 +305,8 @@ WantedBy=multi-user.target"
   $SUDO systemctl enable --quiet "$KBD_UNIT"
   $SUDO systemctl restart "$KBD_UNIT"
   install_early_backlight "$1"
+  save_settings
+  install_restore_hook
 }
 
 remove_backlight() {
@@ -285,6 +314,8 @@ remove_backlight() {
   $SUDO rm -f "$KBD_HOOK" "$KBD_UNIT_FILE"
   $SUDO systemctl daemon-reload
   remove_early_backlight
+  save_settings
+  install_restore_hook
 }
 
 cmd_backlight() {
@@ -304,9 +335,107 @@ cmd_backlight() {
   fi
 }
 
+# Snapshot the managed settings into /var/lib/lid-sleep/settings so that
+# `restore` still knows what the user chose if an update replaces a drop-in.
+save_settings() {
+  local pair src dst
+  $SUDO install -d -m 700 "$SETTINGS_DIR"
+  for pair in "$LOGIND_CONF:logind.conf" "$SLEEP_CONF:sleep.conf" "$KBD_HOOK:kbd-backlight"; do
+    src=${pair%%:*}; dst=${pair##*:}
+    if [[ -f $src ]] && $SUDO grep -q '^# Managed by lid-sleep' "$src"; then
+      $SUDO cp -p "$src" "$SETTINGS_DIR/$dst"
+    else
+      $SUDO rm -f "$SETTINGS_DIR/$dst"
+    fi
+  done
+}
+
+# Install an Omarchy post-update hook that calls `lid-sleep restore`.
+install_restore_hook() {
+  local hook hook_dir
+  hook=$(restore_hook_path)
+  hook_dir=$(dirname "$hook")
+  mkdir -p "$hook_dir"
+  cat >"$hook" <<HOOK
+#!/bin/bash
+# Managed by lid-sleep: re-apply the user's lid-close settings after omarchy update.
+if [[ \$EUID -eq 0 ]]; then
+  "$SELF" restore
+elif sudo -n true 2>/dev/null; then
+  sudo -n "$SELF" restore
+else
+  pkexec "$SELF" restore
+fi
+HOOK
+  chmod 755 "$hook"
+  if [[ -n ${PKEXEC_UID:-${SUDO_UID:-}} ]]; then
+    chown "${PKEXEC_UID:-${SUDO_UID}}:$(id -gn "${PKEXEC_UID:-${SUDO_UID}}")" "$hook" 2>/dev/null || true
+  fi
+}
+
+setting_from() { # current drop-in, legacy drop-in, snapshot name
+  local src=$1 old=$2 snap=$3
+  if [[ -f $src ]] && grep -q '^# Managed by lid-sleep' "$src"; then cat "$src"
+  elif [[ -f $old ]] && grep -q '^# Managed by lid-sleep' "$old"; then cat "$old"
+  elif [[ -f $SETTINGS_DIR/$snap ]]; then cat "$SETTINGS_DIR/$snap"
+  fi
+}
+
+conf_val() { # config text, key
+  sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*//p" <<<"$1" | tail -n1
+}
+
+# Re-apply the user's actual mode, delay and backlight only when the effective
+# configuration differs from what they chose. Nothing is hardcoded here.
+cmd_restore() {
+  local logind sleep kbd action delay want eff_logind eff_sleep args needs_apply=0
+  logind=$(setting_from "$LOGIND_CONF" "$OLD_LOGIND_CONF" logind.conf || true)
+  sleep=$(setting_from "$SLEEP_CONF" "$OLD_SLEEP_CONF" sleep.conf || true)
+  kbd=$(setting_from "$KBD_HOOK" "" kbd-backlight || true)
+
+  action=$(conf_val "$logind" HandleLidSwitch)
+  [[ -n $action ]] || return 0
+
+  case $action in
+    suspend-then-hibernate)
+      delay=$(conf_val "$sleep" HibernateDelaySec)
+      [[ -n $delay ]] || delay=60min
+      want="windows $delay" ;;
+    suspend|hibernate|lock|ignore) want=$action ;;
+    *) return 0 ;;
+  esac
+
+  eff_logind=$(systemd-analyze cat-config systemd/logind.conf 2>/dev/null || true)
+  eff_sleep=$(systemd-analyze cat-config systemd/sleep.conf 2>/dev/null || true)
+
+  [[ $(conf_val "$eff_logind" HandleLidSwitch) == "$action" &&
+     $(conf_val "$eff_logind" HandleLidSwitchExternalPower) == "$(conf_val "$logind" HandleLidSwitchExternalPower)" &&
+     $(conf_val "$eff_logind" HandleLidSwitchDocked) == "$(conf_val "$logind" HandleLidSwitchDocked)" ]] || needs_apply=1
+  if [[ $action == suspend-then-hibernate ]]; then
+    [[ $(conf_val "$eff_sleep" HibernateDelaySec) == "$delay" &&
+       $(conf_val "$eff_sleep" AllowSuspendThenHibernate) == "$(conf_val "$sleep" AllowSuspendThenHibernate)" &&
+       $(conf_val "$eff_sleep" HibernateOnACPower) == "$(conf_val "$sleep" HibernateOnACPower)" ]] || needs_apply=1
+  fi
+  if (( needs_apply )); then
+    read -r -a args <<<"$want"
+    cmd_set "${args[@]}"
+  fi
+
+  local want_level cur_level
+  want_level=$(conf_val "$kbd" LEVEL)
+  if [[ -n $want_level ]]; then
+    cur_level=$(sed -n 's/^LEVEL=\([0-9]*\)$/\1/p' "$KBD_HOOK" 2>/dev/null || true)
+    [[ $cur_level == "$want_level" ]] || cmd_backlight "$want_level"
+  fi
+
+  save_settings
+  install_restore_hook
+}
+
 apply_mode() { # action, delay
   local action=$1 delay=${2:-}
 
+  $SUDO rm -f "$OLD_LOGIND_CONF" "$OLD_SLEEP_CONF"
   write_root_file "$LOGIND_CONF" "# Managed by lid-sleep
 [Login]
 HandleLidSwitch=$action
@@ -326,6 +455,8 @@ HibernateOnACPower=no"
   fi
 
   install_hook
+  save_settings
+  install_restore_hook
   reload_logind
 }
 
@@ -395,8 +526,14 @@ cmd_status() {
 }
 
 cmd_remove() {
-  $SUDO rm -f "$LOGIND_CONF" "$SLEEP_CONF" "$HOOK"
+  local hook
+  $SUDO rm -f "$LOGIND_CONF" "$SLEEP_CONF" "$OLD_LOGIND_CONF" "$OLD_SLEEP_CONF" "$HOOK"
   remove_backlight
+  hook=$(restore_hook_path)
+  if [[ -f $hook ]] && grep -q '^# Managed by lid-sleep' "$hook"; then
+    rm -f "$hook"
+  fi
+  $SUDO rm -rf "$SETTINGS_DIR"
   reload_logind
   echo "Removed. Lid close is back to the system default (sleep only)."
 }
@@ -440,7 +577,7 @@ cmd_json() {
   local action delay mode ready=false
   action=$(systemd-analyze cat-config systemd/logind.conf | awk -F= '/^HandleLidSwitch=/{v=$2} END{print v}')
   delay=$(systemd-analyze cat-config systemd/sleep.conf | awk -F= '/^HibernateDelaySec=/{v=$2} END{print v}')
-  if [[ ! -f $LOGIND_CONF ]]; then mode=default
+  if [[ ! -f $LOGIND_CONF && ! -f $OLD_LOGIND_CONF ]]; then mode=default
   else case $action in
     suspend-then-hibernate) mode=windows ;;
     *) mode=${action:-suspend} ;;
@@ -469,6 +606,7 @@ case ${1:-status} in
   history) cmd_history ;;
   json) cmd_json ;;
   test-hibernate) echo "Hibernating in 3s... power on again to resume."; sleep 3; systemctl hibernate ;;
+  restore) cmd_restore ;;
   remove) cmd_remove ;;
   install) cmd_install ;;
   -h|--help|help) usage ;;
