@@ -101,6 +101,7 @@ lid-sleep backlight 50         keyboard backlight at 50% while awake, off while 
 lid-sleep backlight manual     stop managing the keyboard backlight
 lid-sleep updates on|off       turn the daily update check on or off
 lid-sleep history              battery used during each recent sleep
+lid-sleep restore              re-apply saved settings after an Omarchy update
 lid-sleep test-hibernate       hibernate now to check that it works
 lid-sleep remove               undo everything
 ```
@@ -109,13 +110,29 @@ lid-sleep remove               undo everything
 
 All changes are systemd drop-in files, so `lid-sleep remove` undoes them completely:
 
-- `/etc/systemd/logind.conf.d/30-lid-sleep.conf`: what the lid switch does
-- `/etc/systemd/sleep.conf.d/30-lid-sleep.conf`: hibernate delay, and no hibernating on AC
+- `/etc/systemd/logind.conf.d/60-lid-sleep.conf`: what the lid switch does (the `60-` sort order beats Omarchy's own `10/20/30-lid-*.conf` drop-ins)
+- `/etc/systemd/sleep.conf.d/60-lid-sleep.conf`: hibernate delay, and no hibernating on AC
 - `/usr/lib/systemd/system-sleep/lid-sleep-log`: logs battery % before and after each sleep to `/var/lib/lid-sleep/history`
 - `/usr/lib/systemd/system-sleep/lid-sleep-kbd-backlight` and `/etc/systemd/system/lid-sleep-kbd-backlight.service`: only if you pick a keyboard backlight level
 - `/etc/initcpio/{install,hooks}/lid-sleep-kbd-backlight` and `/etc/mkinitcpio.conf.d/zz-lid-sleep-kbd-backlight.conf`: also only with a backlight level. They light the keys on the disk password screen, so the boot image is rebuilt each time you change the level (about 20 seconds)
 
 Requires systemd 254 or newer.
+
+## After Omarchy updates
+
+Omarchy updates can rewrite `/etc/systemd/logind.conf.d/` and add their own lid
+drop-ins. To keep your choices intact, the plugin:
+
+- writes its drop-ins at `60-lid-sleep.conf`, ahead of Omarchy's `30-*` drop-ins
+- snapshots the managed settings into `/var/lib/lid-sleep/settings/` whenever
+  they change
+- installs `~/.config/omarchy/hooks/post-update.d/lid-sleep-restore.hook`,
+  which runs `lid-sleep restore` at the end of `omarchy update`
+
+`restore` compares your saved mode, hibernate delay and keyboard backlight level
+against the effective configuration and only re-applies what drifted — your
+actual settings are preserved, never reset to a default. You can also run
+`lid-sleep restore` by hand at any time.
 
 ## Uninstall
 
